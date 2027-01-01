@@ -1,0 +1,293 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<title>금액을 바꾸면 움직이는 그래프</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:transparent;color:#1c2524;font:14px/1.45 "Source Sans","Source Sans Pro","Noto Sans KR","Malgun Gothic","Apple SD Gothic Neo",sans-serif;overflow:hidden}
+#app{padding:2px}
+#app.side{display:grid;grid-template-columns:minmax(330px,36%) 1fr;gap:30px;align-items:start}
+.badge{display:flex;flex-wrap:wrap;gap:0 1rem;border-left:5px solid var(--c);background:var(--b);color:var(--c);padding:.42rem .8rem;border-radius:5px}
+.badge .old{color:#5b6765}.badge .nums{color:#1c2524;white-space:nowrap}
+.good{--c:#1c6b45;--b:#eaf5ee}.warn{--c:#8a5a00;--b:#fdf5e2}.bad{--c:#a23325;--b:#fcedea}.none{--c:#5b6765;--b:#f2f5f4}
+h4{font-size:14px;margin:.7rem 0 .1rem;font-weight:700}h4 small{font-weight:400;color:#5b6765;font-size:12.5px}
+.rows{max-height:430px;overflow-y:auto;padding:2px 4px 2px 2px}
+#app.stack .rows{max-height:262px}
+.row{display:grid;grid-template-columns:1fr auto 46px;gap:8px;align-items:center;min-height:42px}
+.row .n{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.row .v{text-align:right;color:#5b6765;font-variant-numeric:tabular-nums}
+.box{display:flex;border:1px solid #cfd8d5;border-radius:8px;background:#f2f5f4;overflow:hidden;height:36px}
+.box:focus-within{border-color:#1f5f5b;background:#fff}.row.over .box{border-color:#a23325;background:#fcedea}
+.box input{width:104px;border:0;background:transparent;font:inherit;text-align:right;padding:0 8px;color:inherit;outline:none;font-variant-numeric:tabular-nums}
+.box button{width:32px;border:0;border-left:1px solid #dde4e2;background:transparent;font-size:16px;color:#1c2524;cursor:pointer}.box button:hover{background:#e3e9e7}
+.auto{width:170px;text-align:right;padding-right:8px;font-variant-numeric:tabular-nums}
+.hint{color:#5b6765;font-size:12.5px;min-height:19px;margin-top:2px}.hint.now{color:#a23325;font-weight:600}
+.head{display:flex;flex-wrap:wrap;gap:6px 14px;align-items:center;margin-top:.7rem;min-height:30px}
+.head b small{font-weight:400}
+.keys{display:flex;flex-wrap:wrap;gap:6px}
+.keys button{font:inherit;font-size:13px;background:#fff;border:2px solid #d5dcda;border-radius:999px;padding:2px 11px;color:#5b6765;cursor:pointer;display:flex;align-items:center;gap:7px}
+.keys button::before{content:"";width:14px;height:4px;border-radius:2px;background:var(--k)}
+.keys button[aria-pressed=true]{border-color:var(--k);color:#1c2524;font-weight:600;background:#fafcfb}
+.keys button:focus-visible,input:focus-visible{outline:2px solid #1f5f5b;outline-offset:2px}
+svg{display:block;width:100%;overflow:visible}svg text{font-family:inherit}
+.plot{position:relative}
+.tip{position:absolute;pointer-events:none;background:#fff;border:1px solid #cfd8d5;border-radius:6px;box-shadow:0 2px 8px rgba(0,0,0,.12);padding:6px 10px;font-size:12.5px;white-space:nowrap;display:none;z-index:2}
+.empty{padding:2.2rem 1rem;text-align:center;color:#5b6765;background:#f2f5f4;border-radius:8px;margin-top:.7rem}
+</style>
+</head>
+<body>
+<div id="app" class="stack"></div>
+<script>
+/* ---- 계산: lab/calc.py, lab/judge.py와 같은 산식. tests/test_live.py가 두 결과를 비교한다 ---- */
+/*CALC*/
+function spread(w, cov) {
+  let s = 0;
+  for (let i = 0; i < w.length; i++) for (let j = 0; j < w.length; j++) s += w[i] * w[j] * cov[i][j];
+  return Math.sqrt(Math.max(0, s));
+}
+const dot = (a, b) => a.reduce((s, x, i) => s + x * b[i], 0);
+
+/* 금액 목록과 현금으로 해마다의 수익률과 변동성, 앞으로의 전망, 판정을 구한다 */
+function solve(m, amounts, cash) {
+  const total = amounts.reduce((a, b) => a + b, 0) + cash;
+  if (!(total > 0)) return null;
+  const w = amounts.map(a => a / total), c = cash / total;
+  const past = m.past.map(y => ({ ret: dot(w, y.mean) + c * m.cash_past, top: null, sd: spread(w, y.cov) }));
+  const low = dot(w, m.low) + c * m.rf, high = dot(w, m.high) + c * m.rf, sd = spread(w, m.cov);
+  const future = m.future.map(() => ({ ret: low, top: high, sd: sd }));
+  return { total, points: [...past, ...future], low, high, sd, verdict: amounts.some(a => a > 0) ? judge(m, low, high, sd) : null };
+}
+function judge(m, low, high, sd) {
+  const e = 1e-9, x = sd / m.limit;
+  if (m.hard && !(sd <= m.limit + e && high >= m.target - e)) return m.hard_title;
+  const risk = x <= m.safe + e ? "충족" : x <= m.edge + e ? "경계" : "초과";
+  const ret = low >= m.target - e ? "충족" : high >= m.target - e ? "가정에 따라 다름" : "미달";
+  return m.titles[risk + "|" + ret];
+}
+/*END*/
+
+/* ---- 화면 ---- */
+const INK = "#1c2524", MUTED = "#5b6765", GRID = "#e3e9e7", LINE = "#a23325";
+const COLOR = { "현재 구성": "#1f7a72", "바꾸기 전": "#87938f", "바꾼 뒤": "#1f7a72" };
+const TEXT = { "현재 구성": INK, "바꾸기 전": "#6c7874", "바꾼 뒤": "#1f7a72" };
+const FIELDS = [["ret", "수익률", "목표 수익률", "target"], ["sd", "변동성", "허용 변동성", "limit"]];
+const app = document.getElementById("app");
+const calm = matchMedia("(prefers-reduced-motion: reduce)").matches;
+const MAX = 10000000, STEP = 100;
+let m = null, goal = [], goalCash = 0;                    /* 입력한 금액 */
+let amt = [], cash = 0;                                   /* 지금 그래프에 그린 금액. 입력한 금액까지 이어서 움직인다 */
+let sent = 0, pending = false, timer = null, anim = null, ui = null, dom = {}, axis = null, on = {};
+const pct = (x, d = 1) => { const v = (x * 100).toFixed(d); return (Number(v) === 0 ? (0).toFixed(d) : v) + "%"; };
+const short = x => Number((x * 100).toFixed(2)) + "%";
+const esc = s => String(s).replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+function won(x) {
+  const v = Math.round(x), e = Math.floor(v / 10000), r = v % 10000, f = n => n.toLocaleString("ko-KR");
+  return e && r ? `${f(e)}억 ${f(r)}만 원` : e ? `${f(e)}억 원` : `${f(v)}만 원`;
+}
+const post = (type, data) => parent.postMessage({ isStreamlitMessage: true, type, ...data }, "*");
+const sum = a => a.reduce((x, y) => x + y, 0);
+const freeCash = () => m.total - m.reserved - sum(goal);     /* 총 금액이 그대로일 때의 현금 */
+const read = t => Math.min(MAX, Number(String(t).replace(/[^0-9]/g, "")) || 0);
+const comma = v => v ? Math.round(v).toLocaleString("ko-KR") : "";
+
+function build() {
+  app.innerHTML = `<div id="ctl"><h4>금액 입력 (만 원) <small id="scale"></small></h4><div class="rows"></div><div class="hint" role="status"></div></div>
+    <div id="view"><div class="badge none"></div><div id="plots"></div></div>`;
+  const rows = app.querySelector(".rows");
+  m.assets.forEach((a, i) => rows.append(row(a.name, i)));
+  rows.append(row("현금", m.fixed ? null : -1));
+  const plots = app.querySelector("#plots");
+  plots.innerHTML = FIELDS.map(([k, t]) => `<div class="head"><b>${t} <small>(연 단위)</small></b><div class="keys" data-k="${k}"></div></div>
+    <div class="plot" data-k="${k}"><svg role="img"></svg><div class="tip"></div></div>`).join("");
+  ui = { rows: [...rows.children], hint: app.querySelector(".hint"), badge: app.querySelector(".badge"), plots, scale: app.querySelector("#scale"), empty: null };
+  for (const [k, , line] of FIELDS) {
+    on[k] ??= new Set(["바꾸기 전", line]);              /* 처음에는 바꾸기 전과 기준선만 보인다 */
+    const box = plots.querySelector(`.keys[data-k=${k}]`);
+    if (m.before) for (const n of ["바꾸기 전", "바꾼 뒤", line]) {
+      const b = document.createElement("button");
+      b.type = "button"; b.textContent = n; b.style.setProperty("--k", COLOR[n] || LINE);
+      b.onclick = () => { on[k].has(n) ? on[k].delete(n) : on[k].add(n); draw(); };
+      box.append(b);
+    }
+    const plot = plots.querySelector(`.plot[data-k=${k}]`);
+    plot.onpointermove = e => tip(plot, k, e); plot.onpointerleave = () => { plot.lastChild.style.display = "none"; };
+  }
+}
+function row(name, i) {
+  const d = document.createElement("div");
+  d.className = "row";
+  d.innerHTML = `<div class="n" title="${esc(name)}">${esc(name)}</div>` + (i === null ? `<div class="auto" title="저절로 계산"></div>`
+    : `<div class="box"><input type="text" inputmode="numeric" autocomplete="off" placeholder="0" aria-label="${esc(name)} 금액 (만 원)"><button type="button" tabindex="-1" aria-label="${esc(name)} ${STEP}만 원 줄이기">−</button><button type="button" tabindex="-1" aria-label="${esc(name)} ${STEP}만 원 늘리기">+</button></div>`)
+    + `<div class="v"></div>`;
+  if (i === null) return d;
+  const s = d.querySelector("input"), [less, more] = d.querySelectorAll("button"), now = () => i < 0 ? goalCash : goal[i];
+  const add = k => { enter(i, Math.min(MAX, Math.max(0, now() + k * STEP))); s.value = document.activeElement === s ? now() || "" : comma(now()); };
+  s.oninput = () => { const v = read(s.value); if (v === MAX) s.value = MAX; enter(i, v); };
+  s.onclick = () => { if (!pending) s.select(); };        /* 입력을 마친 칸을 다시 누르면 통째로 바꿔 쓸 수 있게 한다 */
+  s.onfocus = () => { s.value = now() || ""; s.select(); };
+  s.onblur = () => { s.value = comma(now()); flush(); };
+  s.onkeydown = e => {
+    if (e.key === "Enter") s.blur();
+    if (e.key === "ArrowUp" || e.key === "ArrowDown") { e.preventDefault(); add(e.key === "ArrowUp" ? 1 : -1); }
+  };
+  less.onclick = () => add(-1); more.onclick = () => add(1);
+  return d;
+}
+/* 숫자를 넣을 때마다 그래프를 바로 움직이고, 입력이 멈추면 자세한 결과를 다시 계산하게 한다 */
+function enter(i, v) {
+  if (i < 0) goalCash = v; else goal[i] = v;
+  if (m.fixed) goalCash = freeCash();
+  pending = true;
+  if (m.before) for (const [k] of FIELDS) on[k].add("바꾼 뒤");       /* 바꾸기 시작하면 바꾼 뒤의 선을 보여 준다 */
+  ui.rows.forEach((d, j) => d.classList.toggle("over", goalCash < 0 && j === i));
+  clearTimeout(timer);
+  timer = setTimeout(flush, 900);
+  glide();
+}
+function flush() {
+  clearTimeout(timer);
+  if (!pending || goalCash < 0) return;       /* 총 금액을 넘으면 고칠 때까지 기다린다 */
+  sent = Date.now(); pending = false;
+  post("streamlit:setComponentValue", { dataType: "json", value: { id: sent, amounts: Object.fromEntries(m.assets.map((a, i) => [a.code, goal[i]])), cash: goalCash } });
+}
+function stop() { if (anim) cancelAnimationFrame(anim); anim = axis = null; }
+/* 그래프를 지금 모양에서 입력한 금액의 모양까지 이어서 움직인다 */
+function glide() {
+  stop();
+  const from = [...amt], c0 = cash, to = [...goal], c1 = Math.max(0, goalCash), t0 = performance.now();
+  if (goalCash < 0) return draw();            /* 총 금액을 넘는 값은 그리지 않는다 */
+  if (calm || !(sum(from) + c0 > 0) || !(sum(to) + c1 > 0) || to.every((v, i) => v === from[i]) && c1 === c0) { amt = to; cash = c1; return draw(); }
+  const end = lines(to, c1), old = { ...dom };
+  const goes = Object.fromEntries(FIELDS.map(f => [f[0], range(f, end)]));
+  const go = t => {
+    const x = Math.min(1, Math.max(0, t - t0) / 700), e = x < .5 ? 4 * x ** 3 : 1 - (2 - 2 * x) ** 3 / 2;
+    amt = to.map((v, i) => from[i] + (v - from[i]) * e); cash = c0 + (c1 - c0) * e;
+    axis = x < 1 ? Object.fromEntries(FIELDS.map(([k]) => [k, old[k] ? [0, 1].map(j => old[k][j] + (goes[k][j] - old[k][j]) * e) : goes[k]])) : null;
+    draw();
+    anim = x < 1 ? requestAnimationFrame(go) : null;
+  };
+  anim = requestAnimationFrame(go);
+}
+function lines(a, c) {
+  const now = solve(m, a, c), old = m.before && solve(m, m.before.amounts, m.before.cash);
+  return (m.before ? [["바꾸기 전", old], ["바꾼 뒤", now]] : [["현재 구성", now]]).filter(s => s[1]);
+}
+/* 세로축의 범위. 선을 꺼도 그대로 둔다 */
+function range([k, , , lineKey], series) {
+  const pair = series.length > 1, all = series.flatMap(s => s[1].points), line = m[lineKey], low = Math.min(...all.map(p => p[k]));
+  let lo = Math.min(0, line, low), hi = Math.max(line, .02, ...all.map(p => k === "ret" && !pair && p.top !== null ? Math.max(p.ret, p.top) : p[k]));
+  const pad = (hi - lo) * .3;
+  lo = lo < 0 ? lo - pad : 0; hi += pad;
+  if (lo === 0 && pair && low < hi * .12) lo = -hi * .12;
+  return [lo, hi];
+}
+
+let last = {};      /* 점 위에 설명을 띄우기 위해 기억하는 위치 */
+function draw() {
+  if (!m) return;
+  const now = solve(m, amt, cash), old = m.before && solve(m, m.before.amounts, m.before.cash);
+  const total = sum(goal) + Math.max(0, goalCash) + (m.reserved || 0);
+  ui.scale.textContent = m.fixed ? `총 ${won(m.total)}은 그대로` : total > 0 ? `총 ${won(total)}` : "";
+  ui.rows.forEach((d, i) => {
+    const v = i === goal.length ? Math.max(0, goalCash) : goal[i], s = d.querySelector("input");
+    if (!s) d.querySelector(".auto").textContent = won(v);
+    else if (document.activeElement !== s) s.value = comma(v);
+    d.querySelector(".v").textContent = (total > 0 ? (v / total * 100).toFixed(0) : 0) + "%";
+  });
+  const over = -goalCash;
+  ui.hint.className = over > 0 ? "hint now" : "hint";
+  ui.hint.textContent = over > 0 ? `총 투자 금액보다 ${won(over)} 많습니다. 다른 종목을 먼저 줄이거나 ‘새 돈을 더 넣는다’를 골라 주세요. 그래프는 넘치기 전의 금액으로 그린 것입니다.` : "";
+  if (over <= 0) ui.rows.forEach(d => d.classList.remove("over"));
+  const v = now && now.verdict, prev = old && old.verdict;
+  const num = (a, b, f) => b && f(a) !== f(b) ? `${f(b)} → <b>${f(a)}</b>` : `<b>${f(a)}</b>`;
+  const span = r => `${pct(r.low).slice(0, -1)}~${pct(r.high)}`;
+  ui.badge.className = "badge " + (v ? v[1] : "none");
+  ui.badge.innerHTML = !now ? "금액을 넣으면 판정이 나옵니다." : (v ? `<span>판정: ${prev && prev[0] !== v[0] ? `<span class="old">${esc(prev[0])} →</span> ` : ""}<b>${esc(v[0])}</b></span>` : "주식이나 ETF가 없습니다.")
+    + `<span class="nums">변동성 ${num(now, old, r => pct(r.sd))}</span><span class="nums">기대수익률 ${num(now, old, span)}</span>`;
+  ui.plots.style.display = now ? "" : "none";
+  if (!now && !ui.empty) { ui.empty = document.createElement("div"); ui.empty.className = "empty"; ui.empty.textContent = "위에 금액을 넣으면 여기에 수익률과 변동성 그래프가 나옵니다."; ui.plots.after(ui.empty); }
+  if (now && ui.empty) { ui.empty.remove(); ui.empty = null; }
+  if (now) for (const f of FIELDS) plot(f, lines(amt, cash));
+  size();
+}
+function size() { post("streamlit:setFrameHeight", { height: Math.ceil(app.getBoundingClientRect().height) + 6 }); }
+
+function plot(f, series) {
+  const [k, title, lineName, lineKey] = f;
+  const box = ui.plots.querySelector(`.plot[data-k=${k}]`), svg = box.firstChild, W = box.clientWidth, H = 196;
+  if (W < 50) return;
+  const pair = series.length > 1, ranged = k === "ret" && !pair, line = m[lineKey];
+  const show = pair || m.before ? on[k] : new Set(["현재 구성", lineName]);
+  ui.plots.querySelectorAll(`.keys[data-k=${k}] button`).forEach(b => b.setAttribute("aria-pressed", show.has(b.textContent)));
+  const val = p => p[k], high = p => ranged && p.top !== null ? Math.max(p.ret, p.top) : p[k];
+  const [lo, hi] = dom[k] = axis ? axis[k] : range(f, series);
+  const labels = [...m.past, ...m.future].map(y => y.label), n = labels.length, cut = m.past.length - .5, many = n > 7;
+  const end = n - 1 + .35, right = end + Math.max(.75, end * .13), L = 42, T = 4, B = H - 26;
+  const X = v => L + (v + .4) / (right + .4) * (W - L), Y = v => T + (hi - v) / (hi - lo) * (B - T);
+  const o = [], t = (x, y, s, a) => `<text x="${x.toFixed(1)}" y="${y.toFixed(1)}" ${a}>${esc(s)}</text>`;
+  const ln = (x1, y1, x2, y2, a) => `<line x1="${x1.toFixed(1)}" y1="${y1.toFixed(1)}" x2="${x2.toFixed(1)}" y2="${y2.toFixed(1)}" ${a}/>`;
+  const raw = (hi - lo) / 5, p10 = 10 ** Math.floor(Math.log10(raw)), gap = Math.max(.01, [1, 2, 5, 10].map(q => q * p10).find(q => q >= raw * .8));
+  for (let g = Math.ceil(lo / gap - 1e-9) * gap; g <= hi + 1e-9; g += gap)
+    o.push(ln(L, Y(g), W, Y(g), `stroke="${Math.abs(g) < 1e-9 ? "#93a09d" : GRID}"`), t(L - 8, Y(g) + 4, Math.round(g * 100) + "%", `text-anchor="end" font-size="11" fill="${MUTED}"`));
+  o.push(ln(X(cut), T, X(cut), B, `stroke="${MUTED}" stroke-dasharray="2 3"`));
+  o.push(t(X(cut) - 7, T + 9, "과거 (실제)", `text-anchor="end" font-size="11" fill="${MUTED}"`), t(X(cut) + 7, T + 9, "앞으로 (가정)", `font-size="11" fill="${MUTED}"`));
+  labels.forEach((s, i) => { const [a, b] = [s.split(" ")[0], s.split(" ").slice(1).join(" ")]; o.push(t(X(i), B + 15, a, `text-anchor="middle" font-size="12" fill="${INK}"`)); if (b) o.push(t(X(i), B + 26, b, `text-anchor="middle" font-size="10" fill="${MUTED}"`)); });
+  if (show.has(lineName)) o.push(ln(X(cut), Y(line), X(end), Y(line), `stroke="${LINE}" stroke-width="2"`),
+    t(X(end) + 5, Y(line) - 4, lineName, `font-size="11" font-weight="600" fill="${LINE}"`), t(X(end) + 5, Y(line) + 11, short(line), `font-size="11" font-weight="600" fill="${LINE}"`));
+  const seen = series.filter(s => show.has(s[0])), P = m.past.length, words = [];
+  last[k] = [];
+  for (const [who, r] of seen) {
+    const c = COLOR[who], path = a => a.map((q, j) => (j ? "L" : "M") + X(q[0]).toFixed(1) + " " + Y(q[1]).toFixed(1)).join("");
+    const pts = r.points.map((p, i) => [i, val(p), high(p), p]);
+    o.push(`<path d="${path(pts.slice(P - 1))}" fill="none" stroke="${c}" stroke-width="2.5" stroke-dasharray="3 4"/>`, `<path d="${path(pts.slice(0, P))}" fill="none" stroke="${c}" stroke-width="2.5"/>`);
+    for (const [i, v, h, p] of pts) {
+      const past = i < P, mean = seen.reduce((s, q) => s + val(q[1].points[i]), 0) / seen.length;
+      if (!past && ranged) o.push(ln(X(i), Y(v), X(i), Y(h), `stroke="${INK}" stroke-width="2"`), ln(X(i) - 6, Y(h), X(i) + 6, Y(h), `stroke="${INK}" stroke-width="2"`));
+      o.push(`<circle cx="${X(i).toFixed(1)}" cy="${Y(v).toFixed(1)}" r="5" ${past ? `fill="${c}" stroke="#fff" stroke-width="1.5"` : `fill="#fff" stroke="${c}" stroke-width="2.5"`}/>`);
+      const text = ranged && !past ? `${pct(v).slice(0, -1)}~${pct(h)}` : pct(v), up = seen.length < 2 || (who === "바꾼 뒤" ? v > mean : v >= mean);
+      words.push(t(X(i), up ? Y(h) - 9 : Y(v) + 18, text, `text-anchor="middle" font-size="${many ? 10 : 12}" font-weight="600" fill="${TEXT[who]}" stroke="#fff" stroke-width="4" paint-order="stroke"`));
+      last[k].push({ x: X(i), y: Y(v), html: `<b>${esc(who)}</b> · ${esc(labels[i])} ${past ? "과거 (실제)" : "앞으로 (가정)"}<br>${esc([...m.past, ...m.future][i].span)}<br>${title} (연) <b>${text}</b>` });
+    }
+  }
+  svg.setAttribute("viewBox", `0 0 ${W} ${H}`); svg.setAttribute("height", H); svg.setAttribute("aria-label", `${title} 그래프`);
+  svg.innerHTML = o.join("") + words.join("");
+}
+function tip(box, k, e) {
+  const r = box.getBoundingClientRect(), x = e.clientX - r.left, y = e.clientY - r.top, el = box.lastChild;
+  const q = (last[k] || []).map(p => [Math.hypot(p.x - x, p.y - y), p]).sort((a, b) => a[0] - b[0])[0];
+  if (!q || q[0] > 16) { el.style.display = "none"; return; }
+  el.innerHTML = q[1].html; el.style.display = "block";
+  el.style.left = Math.max(0, Math.min(box.clientWidth - el.offsetWidth, q[1].x - el.offsetWidth / 2)) + "px";
+  el.style.top = (q[1].y > 90 ? q[1].y - el.offsetHeight - 12 : q[1].y + 14) + "px";
+}
+
+function shape() {
+  const side = m && m.before && document.body.clientWidth > 860;
+  app.className = side ? "side" : "stack";
+}
+addEventListener("message", e => {
+  if (!e.data || e.data.type !== "streamlit:render") return;
+  const a = e.data.args.model, was = m, key = x => x && JSON.stringify([x.assets.map(q => q.code + q.name), x.fixed, !!x.before]);
+  const fresh = key(was) !== key(a);
+  m = a;
+  shape();
+  const codes = x => x && x.assets.map(q => q.code).join();
+  /* 아직 보내지 않은 값이나 보낸 뒤 돌아오지 않은 값이 있으면 화면의 값을 지킨다. 바꾸는 방법만 바꿨을 때도 입력하던 값을 이어 쓴다 */
+  const mine = pending && codes(was) === codes(a) || !fresh && sent > a.seen;
+  if (fresh) {
+    const keep = new Map(was ? was.assets.map((q, i) => [q.code, amt[i]]) : []);
+    amt = a.amounts.map((v, i) => keep.get(a.assets[i].code) ?? (was ? 0 : v));
+    if (!was) cash = a.cash;
+    sent = 0;
+    build();
+  }
+  if (!mine) { goal = [...a.amounts]; goalCash = a.cash; pending = false; }
+  else if (fresh) { goalCash = m.fixed ? freeCash() : Math.max(0, goalCash); timer = setTimeout(flush, 300); }
+  glide();
+});
+new ResizeObserver(() => { if (m) { shape(); draw(); } }).observe(document.body);
+post("streamlit:componentReady", { apiVersion: 1 });
+</script>
+</body>
+</html>
